@@ -7308,7 +7308,7 @@ func biliProxied(path string) bool {
 // carries are read on the way past into u. done is false, with nothing
 // written, when the provider serves the model on another of its endpoints
 // but not this one.
-func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, body []byte, u *Usage) (status int, msg string, done bool) {
+func (s *Server) passthroughOnce(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, body []byte, u *Usage, cont *passCont) (status int, msg string, done bool) {
 	// the headers the user gave the model, on p's requests for it
 	r = r.WithContext(provider.WithModel(r.Context(), p.ID, model))
 	// the reply limit the client named, read before the body is rewritten:
@@ -7591,6 +7591,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	if proto == provider.Gemini && p.IsVertex() && geminiWhole {
 		path = provider.VertexWholePath(upstream) // answered as one JSON body
 	}
+	if cont != nil && cont.resume && cont.mode == "prefix" {
+		// DeepSeek serves its prefix mode under /beta, beside the /v1
+		// the base carries (as a translated reply's resume is sent)
+		p.Chat = strings.TrimSuffix(p.Chat, "/v1")
+		path = "/beta" + path
+	}
 	if proto == provider.Anthropic && p.Account == nil && claudeCodeAsks(r) && r.URL.Query().Get("beta") == "true" {
 		path += "?beta=true" // as Claude Code asks it
 	}
@@ -7603,7 +7609,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// a conversation the client ended with the assistant's message, to a
 	// model that took no prefill before, is asked with a user turn after
 	// it (prefill.go, #1447)
-	turnAfter := (proto == provider.Chat || proto == provider.Responses) && !s.fits(p.ID, prefillRefused(model), proto)
+	turnAfter := (cont == nil || !cont.resume) && (proto == provider.Chat || proto == provider.Responses) && !s.fits(p.ID, prefillRefused(model), proto)
 	if turnAfter {
 		body, _ = userLastBody(proto == provider.Chat, body)
 	}
@@ -7851,7 +7857,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		if proto == provider.Chat {
 			ms = refusedInMessages(res.StatusCode, b, body)
 		}
-		if len(fs) == 0 && len(ms) == 0 && !turnAfter && refusesPrefill(res.StatusCode, b) {
+		if len(fs) == 0 && len(ms) == 0 && (cont == nil || !cont.resume) && !turnAfter && refusesPrefill(res.StatusCode, b) {
 			// the model takes no prefill (#1447: Volcengine's Agent Plan
 			// for Codex's resumed reply): the conversation is asked once
 			// more with a user turn after the assistant's message, and so
@@ -8128,6 +8134,19 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	u.RequestID = requestID(res.Header)
 	if res.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		if cont != nil && cont.resume {
+			if refusesPrefill(res.StatusCode, b) {
+				// a model that takes no prefill (prefill.go): the reply ends
+				// with what cut it, as a reply that can't go on does, not with
+				// the refusal of an ask the client never made (#1447)
+				s.markUnfit(p.ID, prefillRefused(model), proto)
+				cont.prefillTurnedAway = true
+				return res.StatusCode, cont.cutMsg, true
+			}
+			msg := explained(p, model, res, b)
+			u.ErrType = provider.ErrorType(b)
+			return res.StatusCode, msg, true
+		}
 		msg := explained(p, model, res, b)
 		if s.noChannelElsewhere(p, model, proto, res.StatusCode, b) {
 			s.markUnfit(p.ID, model, proto)
@@ -8368,7 +8387,15 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		i := bytes.LastIndexByte(pending, '\n')
 		var err error
 		if i >= 0 {
-			_, err = w.Write(pending[:i+1])
+			seg := pending[:i+1]
+			if cont != nil {
+				// the reply's text is journaled for a continuation, and
+				// an echo of what the client has is not said twice
+				seg = cont.client(seg)
+			}
+			if len(seg) > 0 {
+				_, err = w.Write(seg)
+			}
 			pending = pending[i+1:]
 			atLine = true
 		}
@@ -8378,8 +8405,19 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// as it came, as a stream the upstream itself ended short
 	unheld := func() {
 		if len(pending) > 0 {
-			w.Write(pending)
+			seg := pending
+			if cont != nil {
+				seg = cont.client(seg)
+			}
+			if len(seg) > 0 {
+				w.Write(seg)
+			}
 			pending = nil
+		}
+		if cont != nil {
+			if tail := cont.flush(); len(tail) > 0 {
+				w.Write(tail)
+			}
 		}
 	}
 	// dropHalf throws the line still pending away, unless it is a whole
@@ -8410,14 +8448,15 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		n, err := rd.Read(buf)
 		if n > 0 {
 			sniff.write(buf[:n])
-			if proto == provider.Chat && sse && gather == nil && sniff.u.Stop != "" && !sniff.tail.said() {
+			alreadySaid := cont != nil && cont.text.Len() > 0
+			if proto == provider.Chat && sse && gather == nil && sniff.u.Stop != "" && !sniff.tail.said() && !alreadySaid {
 				// the reply's end is in this or a later read, and nothing
 				// has been said in it: hold what follows for the void's
 				// verdict (#2972). A reply that has said something is
 				// never held: its cut is the truncation it always was.
 				holdTail = true
 			}
-			if proto == provider.Chat && sse && gather == nil && sniff.ended && sniff.failed == "" && sniff.u.Stop == "" && sniff.tail.void() &&
+			if proto == provider.Chat && sse && gather == nil && sniff.ended && sniff.failed == "" && sniff.u.Stop == "" && sniff.tail.void() && !alreadySaid &&
 				(sniff.tail.usage || !saysItsEnd(p, proto, upstream)) {
 				// [DONE] with nothing before it, not even a finish_reason:
 				// held, for the empty reply's error to go in its place
@@ -8509,13 +8548,27 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		return out(b)
 	}
+	if sse {
+		sniff.drain()
+	}
+	// when a cut reply is about to be continued, textCallTidy /
+	// anthropicTextCalls keeps any held partial <tool_call> tag back rather
+	// than flushing it as raw text, as streamTranslated leaves held() uncalled
+	// on a continuation (continuation.go)
+	skipWrittenFlush := written != nil && cont != nil && cont.canRetry && sse && r.Context().Err() == nil &&
+		sniff.failed == "" && sniff.u.Stop == "" && !sniff.whole() && cont.possible() &&
+		(rerr != nil && rerr != io.EOF || proto == provider.Anthropic ||
+			proto == provider.Chat && saysItsEnd(p, proto, upstream))
 	if tidy != nil {
 		out := tidy.flush()
 		if written != nil {
-			out = append(written.write(out), written.flush()...)
+			out = written.write(out)
+			if !skipWrittenFlush {
+				out = append(out, written.flush()...)
+			}
 		}
 		write(sign(out))
-	} else if written != nil {
+	} else if written != nil && !skipWrittenFlush {
 		write(sign(written.flush()))
 	}
 	if whole != nil {
@@ -8642,7 +8695,8 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		status, msg := gather.finish(client, p, sse, cut, sniff.failed)
 		return status, msg, true
 	}
-	if proto == provider.Chat && sse && sniff.failed == "" && sniff.u.Stop == "" && sniff.tail.void() &&
+	alreadySaid := cont != nil && cont.text.Len() > 0
+	if proto == provider.Chat && sse && sniff.failed == "" && sniff.u.Stop == "" && sniff.tail.void() && !alreadySaid &&
 		(sniff.tail.usage || !saysItsEnd(p, proto, upstream)) &&
 		(rerr == nil || rerr == io.EOF) && r.Context().Err() == nil {
 		// a 200 that ended, [DONE] or not, having carried nothing — no
@@ -8702,11 +8756,27 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			failed = p.Name + ": " + errEndedShort.Error()
 		}
 		if failed != "" {
+			// the half event the upstream left is dropped (#2580), while a
+			// whole final JSON line missing its newline goes through unheld
+			// first so cont sees it before judging whether to continue
+			dropHalf()
+			// a reply the upstream goes on from a prefill (prefillHow) and
+			// the client has part of is asked again by passthrough instead of
+			// ended; when its tries are up or the continuation can't run,
+			// passthrough ends the stream with the error (continuation.go's
+			// streamTranslated rule, on the passthrough path). Never continue
+			// once the upstream has already sent a finish_reason / stop_reason
+			// or an in-stream error event.
+			if cont != nil && r.Context().Err() == nil && sniff.failed == "" && sniff.u.Stop == "" && cont.possible() {
+				cont.dropPending()
+				w.Write(apart())
+				cont.cut, cont.cutMsg, cont.cutDone = true, failed, rerr != nil && rerr != io.EOF
+				return res.StatusCode, failed, true
+			}
 			// what is appended begins after a blank line, as an event of
 			// its own (TestPassthroughStreamEndsOnLineEnd); the half
-			// event the upstream left is dropped (#2580): a client
+			// event the upstream left was dropped above (#2580): a client
 			// reading it dies on its JSON before the error is reached
-			dropHalf()
 			tail := sniff.resp
 			if rc, ok := written.(*responsesTextCalls); ok && int64(rc.seq) >= tail.next {
 				// the stream's events were numbered again on their way
@@ -8731,7 +8801,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 	}
 	if holdTail {
-		if cutVoid(sniff.u.Stop, !sniff.tail.said(), sniff.u.Output, capped) &&
+		if cutVoid(sniff.u.Stop, !sniff.tail.said() && !alreadySaid, sniff.u.Output, capped) &&
 			replyCheck(r.Context()) == nil {
 			// a void cut at its length, and nothing the agent acts on in
 			// it: the held end is dropped, the error said in its place,
